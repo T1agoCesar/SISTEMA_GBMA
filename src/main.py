@@ -1,155 +1,645 @@
+# =============================================
+# SISTEMA GBMA SEGUROS - CONFERÊNCIA DE DOCUMENTOS
+# Versão 1: apenas LÊ os arquivos e gera relatório.
+# Não move, não apaga e não altera nenhum documento.
+# =============================================
+
+# Bibliotecas opcionais para leitura de imagens (OCR)
+try:
+    import pytesseract
+    from PIL import Image
+except ImportError:
+    pytesseract = None
+    Image = None
+
+import logging
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from pypdf import PdfReader
 
-# Localização das pastas do projeto
+# Esconde avisos técnicos da biblioteca de PDF
+# (por exemplo: "incorrect startxref pointer").
+logging.getLogger("pypdf").setLevel(logging.ERROR)
+
+
+# =============================================
+# CONFIGURAÇÕES DO SISTEMA
+# =============================================
+
 PASTA_PROJETO = Path(__file__).resolve().parent.parent
 PASTA_ENTRADA = PASTA_PROJETO / "entrada"
+PASTA_RELATORIOS = PASTA_PROJETO / "relatorios"
+PASTA_LOGS = PASTA_PROJETO / "logs"
 
-# Palavras-chave expandidas (buscam tanto no nome quanto no texto interno)
-CATEGORIAS = {
-    "CNPJ": ["cnpj", "cadastro nacional da pessoa juridica"],
-    "Contrato social": ["contrato social", "contrato", "clausula primeira"],
-    "Documentação de MEI": ["mei", "ccmei", "microempreendedor individual"],
-    "Identificação do sócio": ["cnh", "identidade", "rg", "carteira nacional de habilitacao"],
-    "eSocial": ["esocial", "recibo de entrega"],
-    "FGTS": ["fgts", "fundo de garantia"],
+NOME_GRUPO_AVULSOS = "(arquivos soltos na pasta entrada)"
+
+# Guarda tudo o que aparece na tela para salvar no relatório.
+LINHAS_RELATORIO = []
+
+
+def mostrar(texto=""):
+    """Mostra o texto na tela e guarda para o relatório."""
+    print(texto)
+    LINHAS_RELATORIO.append(texto)
+
+
+# =============================================
+# CATEGORIAS DE DOCUMENTOS
+# =============================================
+
+# Palavras usadas para reconhecer pelo NOME do arquivo.
+CATEGORIAS_NOME = {
+    "Documentação de MEI": [
+        "ccmei",
+        "microempreendedor individual"
+    ],
+
+    "Contrato social": [
+        "contrato social",
+        "alteracao contratual"
+    ],
+
+    "CNPJ": [
+        "cnpj",
+        "cadastro nacional da pessoa juridica"
+    ],
+
+    "Identificação do sócio": [
+        "cnh",
+        "identidade",
+        "rg",
+        "carteira nacional de habilitacao"
+    ],
+
+    "eSocial": [
+        "esocial",
+        "recibo de entrega"
+    ],
+
+    "FGTS": [
+        "fgts",
+        "fundo de garantia"
+    ],
 }
 
-# Lista de documentos obrigatórios padrão
-DOCS_OBRIGATORIOS = [
-    "CNPJ",
-    "Identificação do sócio",
-    "eSocial",
-    "FGTS",
-]
+# Expressões mais específicas, usadas para reconhecer pelo
+# CONTEÚDO do PDF. Palavras como "cnpj" não servem sozinhas,
+# porque aparecem em quase todos os documentos de uma empresa.
+CATEGORIAS_CONTEUDO = {
+    "Documentação de MEI": [
+        "certificado da condicao de microempreendedor individual",
+        "ccmei"
+    ],
 
+    "Contrato social": [
+        "contrato social",
+        "alteracao contratual",
+        "instrumento particular de constituicao"
+    ],
+
+    "CNPJ": [
+        "comprovante de inscricao e de situacao cadastral",
+        "cadastro nacional da pessoa juridica"
+    ],
+
+    "eSocial": [
+        "esocial",
+        "recibo de entrega"
+    ],
+
+    "FGTS": [
+        "certificado de regularidade do fgts",
+        "fundo de garantia do tempo de servico",
+        "fgts"
+    ],
+
+    "Identificação do sócio": [
+        "carteira nacional de habilitacao",
+        "registro geral",
+        "carteira de identidade"
+    ],
+}
+
+NOMES_TIPO_EMPRESA = {
+    "MEI": "MEI",
+    "NORMAL": "NORMAL (com contrato social)",
+    "CONFLICT": "CONFLITO (CCMEI e contrato social juntos)",
+    "UNIDENTIFIED": "NÃO IDENTIFICADO",
+}
+
+
+# =============================================
+# PREPARAÇÃO DOS TEXTOS
+# =============================================
 
 def preparar_texto(texto):
-    """Deixa o texto em minúsculas, sem acentos e sem símbolos."""
+    """
+    Deixa o texto em minúsculas,
+    sem acentos e com espaços padronizados.
+    """
+
     texto = unicodedata.normalize("NFD", texto)
-    texto = "".join(c for c in texto if unicodedata.category(c) != "Mn")
+
+    texto = "".join(
+        c for c in texto
+        if unicodedata.category(c) != "Mn"
+    )
+
     texto = texto.lower()
-    for simbolo in "_-.":
-        texto = texto.replace(simbolo, " ")
+
+    # Troca qualquer símbolo (_ - . : , / etc.) por espaço,
+    # para que "CNPJ:" seja reconhecido como a palavra "cnpj".
+    texto = "".join(
+        c if c.isalnum() else " "
+        for c in texto
+    )
+
     texto = " ".join(texto.split())
+
     return f" {texto} "
 
 
+def buscar_categorias(texto_limpo, dicionario):
+    """
+    Devolve a lista de categorias cujas palavras
+    aparecem no texto, na ordem do dicionário.
+    """
+
+    encontradas = []
+
+    for categoria, palavras in dicionario.items():
+
+        for palavra in palavras:
+
+            if preparar_texto(palavra) in texto_limpo:
+                encontradas.append(categoria)
+                break
+
+    return encontradas
+
+
+# =============================================
+# EXTRAÇÃO DE TEXTO DOS PDFs
+# =============================================
+
 def extrair_texto_pdf(caminho_arquivo):
-    """Abre um PDF digital e extrai o texto de todas as páginas."""
+    """
+    Abre um PDF digital e extrai
+    o texto de todas as páginas.
+    """
+
     try:
         leitor = PdfReader(caminho_arquivo)
+
         texto_completo = ""
+
         for pagina in leitor.pages:
+
             texto_pagina = pagina.extract_text()
+
             if texto_pagina:
                 texto_completo += texto_pagina + " "
+
         return texto_completo
-    except Exception:
+
+    except Exception as erro:
+        mostrar(
+            f"Erro ao ler PDF {caminho_arquivo.name}: {erro}"
+        )
+
         return ""
 
+
+# =============================================
+# CLASSIFICAÇÃO DOS DOCUMENTOS
+# =============================================
 
 def classificar(arquivo):
     """
     Tenta classificar o arquivo em duas etapas:
-    1. Pelo nome do arquivo.
-    2. Pelo conteúdo interno (se for um arquivo PDF).
-    """
-    # 1ª Tentativa: Nome do arquivo
-    nome_limpo = preparar_texto(arquivo.stem)
-    for categoria, palavras in CATEGORIAS.items():
-        for palavra in palavras:
-            if f" {palavra} " in nome_limpo:
-                return categoria, "Nome do arquivo"
 
-    # 2ª Tentativa: Conteúdo interno (apenas PDFs)
+    1. Pelo nome do arquivo.
+    2. Pelo conteúdo interno, se for PDF com texto.
+
+    Devolve (categoria, origem). Se não conseguir,
+    a categoria é None e a origem explica o motivo.
+    """
+
+    # Primeira tentativa: nome do arquivo
+
+    nome_limpo = preparar_texto(arquivo.stem)
+    por_nome = buscar_categorias(nome_limpo, CATEGORIAS_NOME)
+
+    if por_nome:
+        return por_nome[0], "Nome do arquivo"
+
+    # Segunda tentativa: conteúdo interno do PDF
+
     if arquivo.suffix.lower() == ".pdf":
+
         texto_pdf = extrair_texto_pdf(arquivo)
-        if texto_pdf:
-            texto_limpo = preparar_texto(texto_pdf)
-            for categoria, palavras in CATEGORIAS.items():
-                for palavra in palavras:
-                    if palavra in texto_limpo:
-                        return categoria, "Conteúdo do PDF"
+
+        if not texto_pdf.strip():
+            return None, "PDF sem texto legível (escaneado?)"
+
+        texto_limpo = preparar_texto(texto_pdf)
+
+        # 2a. Expressões específicas
+
+        por_conteudo = buscar_categorias(
+            texto_limpo, CATEGORIAS_CONTEUDO
+        )
+
+        if por_conteudo:
+            return por_conteudo[0], "Conteúdo do PDF"
+
+        # 2b. Palavras genéricas: só aceita se for uma única categoria
+
+        genericas = buscar_categorias(texto_limpo, CATEGORIAS_NOME)
+
+        if len(genericas) == 1:
+            return (
+                genericas[0],
+                "Conteúdo do PDF (palavra genérica: confira)",
+            )
+
+        if len(genericas) > 1:
+            return None, "Conteúdo do PDF ambíguo"
 
     return None, "Não classificado"
 
 
-def conferir_pendencias(categorias_encontradas):
-    """Verifica quais documentos obrigatórios estão faltando."""
+# =============================================
+# CONFERÊNCIA DE DOCUMENTOS OBRIGATÓRIOS
+# =============================================
+
+def identificar_tipo_empresa(categorias_encontradas):
+    """
+    Identifica o tipo somente quando há documento que o comprove.
+    """
+
+    tem_ccmei = "Documentação de MEI" in categorias_encontradas
+    tem_contrato_social = "Contrato social" in categorias_encontradas
+
+    if tem_ccmei and tem_contrato_social:
+        return "CONFLICT"
+
+    if tem_ccmei:
+        return "MEI"
+
+    if tem_contrato_social:
+        return "NORMAL"
+
+    return "UNIDENTIFIED"
+
+
+def conferir_pendencias(categorias_encontradas, tipo_empresa):
+    """
+    Verifica os documentos obrigatórios
+    conforme o tipo da empresa.
+
+    ATENÇÃO: esta lista ainda NÃO foi confirmada como oficial
+    com a equipe de Implantação.
+
+    MEI:
+    - CNPJ
+    - CCMEI
+    - Identificação do sócio/titular
+    - eSocial
+    - FGTS
+
+    NORMAL:
+    - CNPJ
+    - Contrato social
+    - Identificação do sócio
+    - eSocial
+    - FGTS
+    """
+
     pendencias = []
+    documentos_gerais = [
+        "CNPJ",
+        "Identificação do sócio",
+        "eSocial",
+        "FGTS",
+    ]
 
-    tem_contrato = "Contrato social" in categorias_encontradas
-    tem_mei = "Documentação de MEI" in categorias_encontradas
+    for documento in documentos_gerais:
 
-    if not (tem_contrato or tem_mei):
-        pendencias.append("Contrato social ou Documentação de MEI")
+        if documento not in categorias_encontradas:
+            pendencias.append(documento)
 
-    for doc in DOCS_OBRIGATORIOS:
-        if doc not in categorias_encontradas:
-            pendencias.append(doc)
+    if tipo_empresa == "MEI":
+
+        if "Documentação de MEI" not in categorias_encontradas:
+            pendencias.append("CCMEI")
+
+    elif tipo_empresa == "NORMAL":
+
+        if "Contrato social" not in categorias_encontradas:
+            pendencias.append("Contrato social")
+
+    # Para tipo desconhecido ou conflitante, não se presume qual
+    # documento específico da empresa é obrigatório.
 
     return pendencias
 
 
-def listar_documentos():
-    print("=" * 45)
-    print("       SISTEMA GBMA SEGUROS")
-    print("=" * 45)
+def determinar_status_documentacao(
+    tipo_empresa, pendencias, quantidade_nao_classificados
+):
+    """
+    Retorna o status final sem aprovar casos inconclusivos ou pendentes.
+    """
 
-    if not PASTA_ENTRADA.exists():
-        print("A pasta de entrada não foi encontrada.")
-        return
+    if tipo_empresa == "CONFLICT":
+        return "CONFLITO ENTRE DOCUMENTOS: REVISÃO MANUAL NECESSÁRIA"
 
-    arquivos = sorted(
-        arquivo
-        for arquivo in PASTA_ENTRADA.iterdir()
-        if arquivo.is_file()
-    )
+    if tipo_empresa == "UNIDENTIFIED":
+        return "TIPO DE EMPRESA NÃO IDENTIFICADO: REVISÃO MANUAL NECESSÁRIA"
 
-    if not arquivos:
-        print("Nenhum documento encontrado na pasta de entrada.")
-        return
+    if pendencias:
+        return "DOCUMENTAÇÃO PENDENTE"
 
-    print(f"Arquivos encontrados: {len(arquivos)}")
-    print("-" * 45)
+    if quantidade_nao_classificados:
+        return (
+            "OBRIGATÓRIOS RECONHECIDOS, MAS HÁ ARQUIVOS "
+            "PARA REVISÃO MANUAL"
+        )
+
+    return "DOCUMENTAÇÃO COMPLETA (reconhecimento automático: confira)"
+
+
+# =============================================
+# ANÁLISE DE UMA EMPRESA (UM CONJUNTO DE ARQUIVOS)
+# =============================================
+
+def analisar_empresa(nome_empresa, arquivos):
+    """
+    Classifica os arquivos de UMA empresa, confere as pendências
+    e mostra o resultado. Devolve um resumo para o quadro final.
+    """
+
+    mostrar("=" * 45)
+    mostrar(f"EMPRESA: {nome_empresa}")
+    mostrar("=" * 45)
+    mostrar(f"Arquivos encontrados: {len(arquivos)}")
+    mostrar("-" * 45)
 
     classificados = 0
     categorias_encontradas = set()
+    arquivos_nao_classificados = []
+
+    # Classificação individual dos arquivos
 
     for arquivo in arquivos:
+
         categoria, metodo = classificar(arquivo)
+
         if categoria:
             classificados += 1
             categorias_encontradas.add(categoria)
+        else:
+            arquivos_nao_classificados.append(arquivo)
 
-        print(f"Nome: {arquivo.name}")
-        print(f"Tipo: {arquivo.suffix or 'Sem extensão'}")
-        print(f"Categoria: {categoria or 'Não classificado'}")
-        print(f"Origem do Reconhecimento: {metodo}")
-        print("-" * 45)
+        mostrar(f"Nome: {arquivo.name}")
+        mostrar(f"Tipo: {arquivo.suffix or 'Sem extensão'}")
+        mostrar(f"Categoria: {categoria or 'Não classificado'}")
+        mostrar(f"Origem do Reconhecimento: {metodo}")
+        mostrar("-" * 45)
 
     nao_classificados = len(arquivos) - classificados
-    print(f"Classificados: {classificados}")
-    print(f"Não classificados: {nao_classificados}")
 
-    print("\n" + "=" * 45)
-    print("       STATUS DA DOCUMENTAÇÃO")
-    print("=" * 45)
+    mostrar(f"Classificados: {classificados}")
+    mostrar(f"Não classificados: {nao_classificados}")
 
-    pendencias = conferir_pendencias(categorias_encontradas)
+    tipo_empresa = identificar_tipo_empresa(categorias_encontradas)
+    pendencias = conferir_pendencias(categorias_encontradas, tipo_empresa)
+    status = determinar_status_documentacao(
+        tipo_empresa,
+        pendencias,
+        nao_classificados,
+    )
 
-    if not pendencias:
-        print("STATUS: DOCUMENTAÇÃO COMPLETA!")
-        print("A empresa possui todos os documentos obrigatórios.")
+    mostrar()
+    mostrar("--- STATUS DA DOCUMENTAÇÃO ---")
+    mostrar(
+        "Tipo de empresa detectado: "
+        f"{NOMES_TIPO_EMPRESA[tipo_empresa]}"
+    )
+    mostrar("Evidências para identificação:")
+
+    evidencias = []
+
+    if "Documentação de MEI" in categorias_encontradas:
+        evidencias.append("CCMEI reconhecido")
+
+    if "Contrato social" in categorias_encontradas:
+        evidencias.append("Contrato Social reconhecido")
+
+    if evidencias:
+
+        for evidencia in evidencias:
+            mostrar(f"  [OK] {evidencia}")
+
     else:
-        print("STATUS: PENDÊNCIAS ENCONTRADAS!")
-        print("Faltam os seguintes documentos:")
+
+        mostrar(
+            "  Nenhuma evidência encontrada; a ausência dos documentos "
+            "não determina o tipo da empresa."
+        )
+
+    mostrar()
+    mostrar("Categorias reconhecidas:")
+
+    if categorias_encontradas:
+
+        for categoria in sorted(categorias_encontradas):
+            mostrar(f"  [OK] {categoria}")
+
+    else:
+
+        mostrar("  Nenhuma")
+
+    mostrar()
+    mostrar("Documentos obrigatórios pendentes:")
+
+    if pendencias:
+
         for item in pendencias:
-            print(f"  [X] {item}")
-    print("=" * 45)
+            mostrar(f"  [X] {item}")
+
+    else:
+
+        mostrar("  Nenhum")
+
+    mostrar()
+    mostrar(f"STATUS: {status}")
+
+    if tipo_empresa == "UNIDENTIFIED":
+        mostrar(
+            "É necessária revisão manual para identificar o tipo e "
+            "confirmar o documento específico exigido."
+        )
+
+    elif tipo_empresa == "CONFLICT":
+        mostrar(
+            "CCMEI e Contrato Social foram reconhecidos. "
+            "Verifique os documentos manualmente."
+        )
+
+    if arquivos_nao_classificados:
+
+        mostrar()
+        mostrar("Arquivos não classificados para revisão manual:")
+
+        for arquivo in arquivos_nao_classificados:
+            mostrar(f"  [!] {arquivo.name}")
+
+    mostrar()
+
+    return {
+        "empresa": nome_empresa,
+        "arquivos": len(arquivos),
+        "tipo": NOMES_TIPO_EMPRESA[tipo_empresa],
+        "status": status,
+        "pendencias": pendencias,
+    }
+
+
+# =============================================
+# RELATÓRIO E HISTÓRICO
+# =============================================
+
+def salvar_relatorio():
+    """Salva o que apareceu na tela em um arquivo da pasta relatorios."""
+
+    PASTA_RELATORIOS.mkdir(exist_ok=True)
+
+    agora = datetime.now()
+    nome = f"relatorio_{agora:%Y-%m-%d_%H%M%S}.txt"
+    caminho = PASTA_RELATORIOS / nome
+
+    caminho.write_text(
+        "\n".join(LINHAS_RELATORIO),
+        encoding="utf-8",
+    )
+
+    return caminho
+
+
+def registrar_historico(total_empresas, total_arquivos, caminho_relatorio):
+    """
+    Acrescenta uma linha no arquivo logs/historico.log.
+    Não grava nomes de empresas nem de arquivos.
+    """
+
+    PASTA_LOGS.mkdir(exist_ok=True)
+
+    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    linha = (
+        f"{agora} | empresas: {total_empresas} | "
+        f"arquivos: {total_arquivos} | "
+        f"relatório: {caminho_relatorio.name}"
+    )
+
+    with open(
+        PASTA_LOGS / "historico.log", "a", encoding="utf-8"
+    ) as arquivo_log:
+        arquivo_log.write(linha + "\n")
+
+
+# =============================================
+# EXECUÇÃO DO SISTEMA
+# =============================================
+
+def listar_arquivos(pasta):
+    """Lista os arquivos (não pastas) de uma pasta, em ordem."""
+
+    return sorted(
+        item for item in pasta.iterdir() if item.is_file()
+    )
+
+
+def executar_sistema():
+
+    mostrar("=" * 45)
+    mostrar("       SISTEMA GBMA SEGUROS")
+    mostrar("=" * 45)
+    mostrar(f"Data e hora: {datetime.now():%d/%m/%Y %H:%M:%S}")
+    mostrar(
+        "Apoio à conferência: o resultado é automático. "
+        "Confira os documentos."
+    )
+    mostrar(
+        "O sistema não lê imagens nem PDFs escaneados, e a lista de "
+        "documentos obrigatórios ainda não foi confirmada como oficial."
+    )
+    mostrar()
+
+    if not PASTA_ENTRADA.exists():
+
+        mostrar("A pasta de entrada não foi encontrada.")
+        return
+
+    # Cada subpasta de "entrada" é uma empresa.
+    # Arquivos soltos em "entrada" formam um grupo à parte.
+
+    grupos = []
+
+    for subpasta in sorted(
+        item for item in PASTA_ENTRADA.iterdir() if item.is_dir()
+    ):
+        arquivos = listar_arquivos(subpasta)
+
+        if arquivos:
+            grupos.append((subpasta.name, arquivos))
+
+    avulsos = listar_arquivos(PASTA_ENTRADA)
+
+    if avulsos:
+        grupos.append((NOME_GRUPO_AVULSOS, avulsos))
+
+    if not grupos:
+
+        mostrar("Nenhum documento encontrado na pasta de entrada.")
+        return
+
+    resumos = []
+
+    for nome_empresa, arquivos in grupos:
+        resumos.append(analisar_empresa(nome_empresa, arquivos))
+
+    # Quadro final
+
+    mostrar("=" * 45)
+    mostrar("       RESUMO GERAL")
+    mostrar("=" * 45)
+
+    for resumo in resumos:
+
+        mostrar(f"- {resumo['empresa']}")
+        mostrar(f"    Arquivos: {resumo['arquivos']}")
+        mostrar(f"    Tipo: {resumo['tipo']}")
+        mostrar(f"    Status: {resumo['status']}")
+
+        if resumo["pendencias"]:
+            mostrar(
+                "    Pendentes: " + ", ".join(resumo["pendencias"])
+            )
+
+    mostrar("=" * 45)
+
+    total_arquivos = sum(resumo["arquivos"] for resumo in resumos)
+
+    caminho = salvar_relatorio()
+    registrar_historico(len(resumos), total_arquivos, caminho)
+
+    print(f"\nRelatório salvo em: {caminho}")
 
 
 if __name__ == "__main__":
-    listar_documentos()
+
+    executar_sistema()
