@@ -1,1 +1,6 @@
 pypdf
+pypdfium2
+Pillow
+pytesseract
+python-docx
+PySide6

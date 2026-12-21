@@ -19,3 +19,7 @@ relatorios/
 
 logs/
 !logs/.gitkeep
+
+build/
+dist/
+*.spec
