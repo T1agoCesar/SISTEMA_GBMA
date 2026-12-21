@@ -11,6 +11,7 @@ Formatos lidos:
 import logging
 import os
 import shutil
+import sys
 import unicodedata
 from pathlib import Path
 
@@ -73,25 +74,42 @@ def contem_expressao(texto_preparado, expressao):
 # OCR
 # ---------------------------------------------------------------
 
+def tesseract_embutido():
+    """
+    Tesseract que acompanha o aplicativo: pasta "tesseract" ao lado do
+    GBMA Seguros.exe (ou na pasta do projeto, ao rodar pelo Python).
+    """
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).resolve().parent
+    else:
+        base = Path(__file__).resolve().parent.parent
+    for nome in ("tesseract.exe", "tesseract"):
+        candidato = base / "tesseract" / nome
+        if candidato.is_file():
+            return str(candidato)
+    return None
+
+
 def configurar_tesseract(caminho=None):
     """
     Aponta o pytesseract para o executável do Tesseract.
+    Ordem: caminho das Configurações, Tesseract embutido no aplicativo,
+    Tesseract instalado no computador.
     Devolve True se o OCR ficou disponível.
     """
     if pytesseract is None:
         return False
 
-    candidatos = []
-    if caminho:
-        candidatos.append(caminho)
-    encontrado = shutil.which("tesseract")
-    if encontrado:
-        candidatos.append(encontrado)
+    candidatos = [caminho, tesseract_embutido(), shutil.which("tesseract")]
     candidatos.extend(CAMINHOS_TESSERACT_WINDOWS)
 
     for candidato in candidatos:
         if candidato and os.path.isfile(candidato):
             pytesseract.pytesseract.tesseract_cmd = candidato
+            tessdata = Path(candidato).resolve().parent / "tessdata"
+            if tessdata.is_dir():
+                # Garante que o Tesseract use os idiomas da própria pasta.
+                os.environ["TESSDATA_PREFIX"] = str(tessdata)
             return True
 
     return False

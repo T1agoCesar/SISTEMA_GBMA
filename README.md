@@ -62,6 +62,14 @@ titular funcionário.
 
 ## Instalação no Windows
 
+**Forma mais simples (sem instalar nada):** a cada atualização, o GitHub gera
+o aplicativo pronto, já com o OCR em português. No GitHub, abra **Actions →
+Aplicativo Windows**, clique na execução mais recente (com o ✔ verde) e baixe
+**GBMA-Seguros-Windows** em *Artifacts*. Extraia o `.zip` e abra
+`GBMA Seguros.exe`. Para usar em outros computadores, copie a pasta inteira.
+
+**Gerando no próprio computador:**
+
 1. Instale o Python 3.11 ou mais novo (python.org), marcando *Add Python to PATH*.
 2. Instale o **Tesseract OCR** com o idioma **Portuguese** (instalador do
    UB Mannheim). Sem ele, fotos e PDFs escaneados são identificados só pelo
